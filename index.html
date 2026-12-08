@@ -5810,6 +5810,9 @@ function siteDataUrls(f){
     const user=h.split(".")[0], first=location.pathname.split("/").filter(Boolean)[0]||"";
     const repo=first&&!first.includes(".")?first:h;
     u.push(`https://raw.githubusercontent.com/${user}/${repo}/main/${f}?t=${Date.now()}`);
+  } else if(/^https?:$/.test(location.protocol)&&h&&h!=="localhost"&&!/^127\./.test(h)){
+    // adresse personnalisée (ex. macroviewer.fr) : mêmes fichiers bruts du dépôt
+    u.push(`https://raw.githubusercontent.com/raphael-ses21/macroviewer/main/${f}?t=${Date.now()}`);
   }
   u.push(`${f}?t=${Date.now()}`);
   return u;

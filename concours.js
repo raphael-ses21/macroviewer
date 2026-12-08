@@ -5,11 +5,18 @@
    - les autres rejoignent le groupe avec ce code et un pseudo ;
    - chacun joue avec les vrais cours, le classement se met à jour en direct.
    Les données sont rangées dans une base Supabase (voir concours.sql et
-   concours-config.js). Chaque visiteur reçoit un identifiant anonyme.
+   concours-config.js). Chaque visiteur reçoit un identifiant anonyme ;
+   il peut créer un compte (identifiant + mot de passe, voir comptes.sql)
+   pour retrouver ses concours et son portefeuille sur tous ses appareils.
    ===================================================================== */
 (function(){
   const CFG=window.MV_CONCOURS||{};
-  const LS_ACTIVE="mv.contest.active", LS_JOINED="mv.contest.joined";
+  { const st=document.createElement("style");
+    st.textContent='input[type=password]{background:#060c18;border:1px solid var(--edge,#16233b);border-radius:12px;padding:9px 10px;color:var(--fg);font:inherit;width:100%}input[type=password]:focus{border-color:var(--blue);outline:none}html[data-ui="light"] input[type=password]{background:#fff}#acct-sheet .sb p{font-size:14.5px}#acct-row b{font-weight:600}';
+    document.head.appendChild(st); }
+  const LS_ACTIVE="mv.contest.active", LS_JOINED="mv.contest.joined", LS_ACCT="mv.account", LS_SYNC="mv.state.synced";
+  let ACCT=lsGet(LS_ACCT)||null;                  // identifiant du compte connecté sur cet appareil (null : pas connecté)
+  let acctOn=true;                                // false si comptes.sql n'a pas encore été lancé dans Supabase
   const configured=()=>!!(CFG.mock||(CFG.url&&CFG.key));
   let api=null, ready=null, state="idle";        // idle | loading | ok | error
   let groups=[];                                  // [{group, me:{cash,pos,trades}, pseudo}]
@@ -23,8 +30,15 @@
     const sb=window.supabase.createClient(CFG.url,CFG.key,{auth:{persistSession:true,storageKey:"mv.concours.auth"}});
     let {data:{session}}=await sb.auth.getSession();
     if(!session){ const r=await sb.auth.signInAnonymously(); if(r.error) throw r.error; session=r.data.session; }
-    const uid=session.user.id, chk=r=>{ if(r.error) throw r.error; return r.data; };
-    return {uid,
+    let uid=session.user.id; const chk=r=>{ if(r.error) throw r.error; return r.data; };
+    return {get uid(){ return uid; },
+      // comptes : uid devient l'identifiant du compte (le même sur tous les appareils)
+      account:async()=>{ const r=chk(await sb.rpc("my_account")); if(r&&r.id) uid=r.id; return r&&r.login||null; },
+      createAccount:async(l,p)=>{ const r=chk(await sb.rpc("create_account",{p_login:l,p_pass:p})); uid=r.id; return r.login; },
+      login:async(l,p)=>{ const r=chk(await sb.rpc("login_account",{p_login:l,p_pass:p})); if(r.error) throw new Error(r.error); uid=r.id; return r.login; },
+      logout:async()=>{ try{ await sb.rpc("logout_account"); }catch(e){} await sb.auth.signOut({scope:"local"}); },
+      getState:async()=>chk(await sb.rpc("get_state")),
+      putState:async d=>chk(await sb.rpc("put_state",{p_data:d})),
       createGroup:async g=>chk(await sb.from("groups").insert(g).select().single()),
       join:async(code,pseudo)=>chk(await sb.rpc("join_group",{p_code:code,p_pseudo:pseudo})),
       myGroups:async()=>chk(await sb.from("members").select("*, groups(*)").eq("player_id",uid)),
@@ -38,8 +52,17 @@
   // base simulée dans le navigateur, pour tester sans Supabase (MV_CONCOURS = {mock:true})
   function mockApi(){
     const K="mv.mock.db", db=()=>lsGet(K)||{groups:{},members:[],orders:[]}, put=d=>lsSet(K,d), E=m=>new Error(m);
-    let uid=lsGet("mv.mock.uid"); if(!uid){ uid="u"+Math.random().toString(36).slice(2,10); lsSet("mv.mock.uid",uid); }
-    return {uid,
+    let dev=lsGet("mv.mock.uid"); if(!dev){ dev="u"+Math.random().toString(36).slice(2,10); lsSet("mv.mock.uid",dev); }
+    const acc=()=>{ const d=db(); d.accounts=d.accounts||{}; d.devices=d.devices||{}; return d; };
+    let uid=(acc().devices[dev])||dev;
+    return {get uid(){ return uid; },
+      async account(){ const d=acc(), a=d.devices[dev]; uid=a||dev; return a?Object.keys(d.accounts).find(l=>d.accounts[l].id===a):null; },
+      async createAccount(l,p){ const d=acc(); l=l.trim().toLowerCase(); if(!/^[a-z0-9._-]{3,30}$/.test(l)) throw E("Identifiant invalide"); if(p.length<6) throw E("Mot de passe invalide");
+        if(d.devices[dev]) throw E("Déjà connecté à un compte"); if(d.accounts[l]) throw E("Identifiant déjà pris"); d.accounts[l]={id:dev,p}; d.devices[dev]=dev; put(d); uid=dev; return l; },
+      async login(l,p){ const d=acc(), a=d.accounts[l.trim().toLowerCase()]; if(!a||a.p!==p) throw E("Identifiant ou mot de passe incorrect"); d.devices[dev]=a.id; put(d); uid=a.id; return l.trim().toLowerCase(); },
+      async logout(){ const d=acc(); delete d.devices[dev]; put(d); dev="u"+Math.random().toString(36).slice(2,10); lsSet("mv.mock.uid",dev); uid=dev; },
+      async getState(){ const d=acc(), a=d.devices[dev], st=a&&(d.states||{})[a]; return st?{data:st.data,at:st.at}:null; },
+      async putState(x){ const d=acc(), a=d.devices[dev]; if(!a) return; d.states=d.states||{}; d.states[a]={data:x,at:new Date().toISOString()}; put(d); },
       async createGroup(g){ const d=db(); if(d.groups[g.code]) throw E("duplicate key"); g={...g,owner:uid,created_at:new Date().toISOString()}; d.groups[g.code]=g; put(d); return g; },
       async join(code,pseudo){ const d=db(), g=d.groups[code]; if(!g) throw E("Code inconnu"); if(Date.now()>Date.parse(g.ends_at)) throw E("Ce concours est terminé");
         let m=d.members.find(x=>x.group_code===code&&x.player_id===uid); if(m) return m;
@@ -75,13 +98,20 @@
   const parisDay=t=>new Intl.DateTimeFormat("fr-CA",{timeZone:"Europe/Paris",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date(t));
   function init(){
     if(!ready){ state="loading";
-      ready=(CFG.mock?Promise.resolve(mockApi()):supabaseApi()).then(a=>{ api=a; return loadMine(); }).then(()=>{ state="ok"; refreshView(); })
+      ready=(CFG.mock?Promise.resolve(mockApi()):supabaseApi()).then(a=>{ api=a; return checkAccount(); }).then(()=>loadMine()).then(()=>{ state="ok"; refreshView(); })
         .catch(e=>{ ready=null; state="error"; msg=["err",errTxt(e)]; refreshView(); throw e; });
     }
     return ready;
   }
   function errTxt(e){
     const m=String(e&&(e.message||e.details)||e);
+    if(/Identifiant déjà pris|accounts_login_key/i.test(m)) return "Cet identifiant est déjà pris. Choisis-en un autre.";
+    if(/Identifiant invalide/i.test(m)) return "L'identifiant doit faire 3 à 30 caractères : lettres sans accent, chiffres, point, tiret ou _.";
+    if(/Mot de passe invalide/i.test(m)) return "Le mot de passe doit faire au moins 6 caractères.";
+    if(/Trop d.essais/i.test(m)) return "Trop d'essais : réessaie dans 15 minutes.";
+    if(/mot de passe incorrect/i.test(m)) return "Identifiant ou mot de passe incorrect.";
+    if(/Déjà connecté/i.test(m)) return "Cet appareil est déjà connecté à un compte.";
+    if(/(create_account|login_account|my_account|get_state|put_state)|PGRST202/i.test(m)) return "Les comptes ne sont pas encore activés : il faut lancer comptes.sql dans Supabase.";
     if(/Code inconnu/i.test(m)) return "Ce code n'existe pas. Vérifie les 6 caractères.";
     if(/termin/i.test(m)) return "Ce concours est terminé : on ne peut plus le rejoindre.";
     if(/members_pseudo_unique/.test(m)) return "Ce pseudo est déjà pris dans ce groupe. Choisis-en un autre.";
@@ -240,7 +270,8 @@
       <span class="note">Capital de départ : <b>${fmtEur(Number(g.start_cash))}</b></span>
       <span class="note">${Number(g.leverage)>1?`Effet de levier : <b>×${g.leverage}</b>`:"<b>Sans effet de levier</b>"}</span>
       <span class="note">Vente à découvert : <b>${g.shorts?"autorisée":"interdite"}</b></span>
-      <span class="note">Du ${dt(g.starts_at)} au ${dt(g.ends_at)}</span></div>
+      <span class="note">Du ${dt(g.starts_at)} au ${dt(g.ends_at)}</span>
+      ${s!=="over"?`<span class="note">Inscriptions <b>ouvertes jusqu'à la fin</b></span>`:""}</div>
       ${Number(g.leverage)>1?`<p class="note" style="margin:6px 0 0">Avec un levier ×${g.leverage}, tu peux investir jusqu'à ${g.leverage} fois la valeur de ton portefeuille : les gains comme les pertes sont multipliés. Si ta valeur tombe sous 5 % de ton exposition, toutes tes positions sont fermées (appel de marge).</p>`:""}`;
   }
   function board(g){
@@ -287,12 +318,124 @@
         ${rules(g)}${board(g)}${dailyBoard(g)}`;
     } else body=`<p class="note" style="margin:0">Crée un groupe pour organiser un concours de Bourse avec ta classe, ou rejoins-en un avec le code qu'on t'a donné. Chaque participant reçoit le même capital virtuel et joue avec les vrais cours.</p>`;
     const load=state==="loading"?`<p class="note" style="margin:0">Connexion au serveur des concours…</p>`:"";
-    return panel("Groupes et concours","GRP",`<div class="pb grid" style="gap:12px">${chips}${load}${m}${body}${form?"":acts}</div>`);
+    const who=ACCT?`<p class="note" style="margin:0">Compte : <b>${esc(ACCT)}</b> · tes concours te suivent sur tous tes appareils. <button class="linkish" data-acct="open">Gérer</button></p>`
+      :`<p class="note" style="margin:0">Pour jouer sur ton ordinateur <b>et</b> ton téléphone : <button class="linkish" data-acct="create">crée un compte</button> ou <button class="linkish" data-acct="login">connecte-toi</button>.</p>`;
+    return panel("Groupes et concours","GRP",`<div class="pb grid" style="gap:12px">${who}${chips}${load}${m}${body}${form?"":acts}</div>`);
   }
   function tradeSwitch(){
     if(!configured()||!groups.length) return "";
     return `<div class="note" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Jouer dans : <select data-grp-switch><option value="">Mon portefeuille</option>${groups.map(g=>`<option value="${esc(g.group.code)}" ${ACTIVE&&ACTIVE.group.code===g.group.code?"selected":""}>Concours « ${esc(g.group.name)} »</option>`).join("")}</select></div>`;
   }
+
+  /* ---------- compte : identifiant + mot de passe ----------
+     Créer un compte garde les concours et le portefeuille de cet appareil.
+     Se connecter ailleurs (téléphone, autre ordinateur) retrouve tout. */
+  async function checkAccount(){
+    try{ ACCT=await api.account(); acctOn=true; }
+    catch(e){ ACCT=null; acctOn=false; }                       // comptes.sql pas encore lancé : le site marche comme avant
+    ACCT?lsSet(LS_ACCT,ACCT):lsDel(LS_ACCT);
+    hookState(); acctFoot();
+    if(ACCT) pullState(false);
+  }
+  function lsDel(k){ try{ localStorage.removeItem(k); }catch(e){} }
+  // portefeuille virtuel personnel : enregistré sur le compte à chaque modification (fonction save() du site)
+  function hookState(){
+    remote=ACCT&&api?{ref:{set:()=>pushState()}}:null;
+  }
+  const pushState=()=>{ const at=Number(S.updatedAt||0); return api.putState(S).then(()=>lsSet(LS_SYNC,at)); };
+  async function pullState(replace){
+    try{
+      const r=await api.getState();
+      const d=r&&r.data, rAt=Number(d&&d.updatedAt||0), last=Number(lsGet(LS_SYNC)||0);
+      // modifié sur un autre appareil depuis la dernière synchronisation : on reprend la version du compte
+      if(d&&typeof d==="object"&&(replace||rAt>last)){
+        S=Object.assign({profile:null,cash:START_CASH,pos:{},trades:[],updatedAt:0},d);
+        lsSet(LS_STATE,S); lsSet(LS_SYNC,rAt); render(true);
+      } else if(!d||Number(S.updatedAt||0)>rAt) await pushState();
+    }catch(e){}
+  }
+  function acctFoot(){
+    const foot=document.querySelector(".side-foot"); if(!foot||!configured()) return;
+    let row=document.getElementById("acct-row");
+    if(!row){ row=document.createElement("div"); row.id="acct-row"; foot.insertBefore(row,foot.firstChild); }
+    row.innerHTML=ACCT?`<span>Compte : <b>${esc(ACCT)}</b></span><button class="linkish" data-acct="open">Gérer</button>`
+      :`<span class="muted">Pas connecté</span><button class="linkish" data-acct="login">Se connecter</button>`;
+  }
+  let acctTab="login", acctMsg=null, acctBusy=false;
+  function acctSheet(){
+    let el=document.getElementById("acct-sheet");
+    if(!el){ el=document.createElement("div"); el.id="acct-sheet"; el.className="sheet"; el.setAttribute("role","dialog"); el.setAttribute("aria-modal","true"); el.setAttribute("aria-label","Mon compte"); document.body.appendChild(el);
+      el.addEventListener("click",e=>{ if(e.target===el) closeAcct(); }); }
+    const m=acctMsg?`<p class="msg ${acctMsg[0]}" role="status" style="margin:0">${esc(acctMsg[1])}</p>`:"";
+    let body;
+    if(ACCT){
+      body=`<p>Tu es connecté avec l'identifiant <b>${esc(ACCT)}</b>.</p>
+        <p class="note" style="margin:0">Tes concours et ton portefeuille virtuel sont enregistrés sur ton compte. Sur un autre appareil, ouvre MacroViewer et connecte-toi avec le même identifiant et le même mot de passe.</p>
+        ${m}<div class="btns"><button class="btn" type="button" data-acct="logout">Se déconnecter de cet appareil</button><button class="btn primary" type="button" data-acct="close">Fermer</button></div>`;
+    } else {
+      const c=acctTab==="create";
+      body=`<div class="filters" role="tablist"><button type="button" data-acct="login" aria-pressed="${!c}">Se connecter</button><button type="button" data-acct="create" aria-pressed="${c}">Créer un compte</button></div>
+        <p class="note" style="margin:0">${c?"Ton compte garde tes concours et ton portefeuille virtuel de cet appareil. Ensuite, connecte-toi avec le même identifiant sur ton téléphone ou un autre ordinateur pour tout retrouver."
+          :"Connecte-toi pour retrouver tes concours et ton portefeuille virtuel sur cet appareil."}</p>
+        <form id="acct-form" class="grid" style="gap:12px" novalidate>
+          <div class="field"><label for="acct-l">Identifiant</label><input id="acct-l" type="text" maxlength="30" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Ex. : lea.martin"></div>
+          <div class="field"><label for="acct-p">Mot de passe</label><input id="acct-p" type="password" maxlength="72" autocomplete="${c?"new-password":"current-password"}" placeholder="${c?"6 caractères minimum":""}"></div>
+          ${c?`<div class="field"><label for="acct-p2">Confirme le mot de passe</label><input id="acct-p2" type="password" maxlength="72" autocomplete="new-password"></div>`:""}
+          ${m}
+          <div class="btns"><button class="btn primary" type="submit" ${acctBusy?"disabled":""}>${c?"Créer mon compte":"Se connecter"}</button><button class="btn" type="button" data-acct="close">Fermer</button></div>
+          ${c?`<p class="note" style="margin:0">Pas besoin d'adresse e-mail. Note bien ton mot de passe : en cas d'oubli, demande à la personne qui gère le site.</p>`
+            :`<p class="note" style="margin:0">Ce que tu as fait sur cet appareil sans être connecté est remplacé par ce qui est enregistré sur ton compte.</p>`}
+        </form>`;
+    }
+    const keep=["acct-l","acct-p","acct-p2"].map(id=>{ const i=document.getElementById(id); return i?[id,i.value]:null; }).filter(Boolean);
+    el.innerHTML=`<div class="sheet-in" style="max-width:460px"><div class="sb"><h2>Mon compte</h2>${body}</div></div>`;
+    for(const [id,v] of keep){ const i=document.getElementById(id); if(i) i.value=v; }
+    el.hidden=false; if(typeof closeMenu==="function") closeMenu();
+    if(typeof translateTree==="function") translateTree(el);
+    const f=[...el.querySelectorAll("#acct-form input")].find(i=>!i.value)||el.querySelector("button"); if(f&&!acctBusy) setTimeout(()=>f.focus(),30);
+  }
+  function openAcct(tab){
+    if(!configured()) return;
+    if(tab) acctTab=tab; acctMsg=null; acctSheet();
+    if(state==="idle") init().then(()=>{ if(!document.getElementById("acct-sheet").hidden) acctSheet(); }).catch(()=>{});
+  }
+  function closeAcct(){ const el=document.getElementById("acct-sheet"); if(el) el.hidden=true; }
+  async function submitAcct(){
+    const l=document.getElementById("acct-l").value.trim().toLowerCase(), p=document.getElementById("acct-p").value, c=acctTab==="create";
+    if(!/^[a-z0-9._-]{3,30}$/.test(l)){ acctMsg=["err","L'identifiant doit faire 3 à 30 caractères : lettres sans accent, chiffres, point, tiret ou _."]; return acctSheet(); }
+    if(p.length<6){ acctMsg=["err","Le mot de passe doit faire au moins 6 caractères."]; return acctSheet(); }
+    if(c&&p!==document.getElementById("acct-p2").value){ acctMsg=["err","Les deux mots de passe ne sont pas identiques."]; return acctSheet(); }
+    acctBusy=true; acctMsg=["ok",c?"Création du compte…":"Connexion…"]; acctSheet();
+    try{
+      await init();
+      if(!acctOn) throw new Error("PGRST202 create_account");
+      if(c){ ACCT=await api.createAccount(l,p); lsSet(LS_ACCT,ACCT); hookState(); await pushState().catch(()=>{}); }
+      else { ACCT=await api.login(l,p); lsSet(LS_ACCT,ACCT); hookState(); await pullState(true); }
+      groups=[]; ACTIVE=null; await loadMine(); if(groups.length) lsSet(LS_JOINED,true);
+      acctBusy=false; acctMsg=["ok",c?`Compte « ${ACCT} » créé ! Connecte-toi avec cet identifiant sur tes autres appareils.`:`Bienvenue ${ACCT} ! Tes concours et ton portefeuille sont chargés.`];
+      acctFoot(); render(true); acctSheet();
+    }catch(e){ acctBusy=false; acctMsg=["err",errTxt(e)]; acctSheet(); }
+  }
+  async function logoutAcct(){
+    acctMsg=["ok","Déconnexion…"]; acctSheet();
+    try{ await init(); await api.logout(); }catch(e){}
+    for(const k of [LS_ACCT,LS_SYNC,LS_JOINED,LS_ACTIVE,LS_STATE]) lsDel(k);
+    location.reload();
+  }
+  document.addEventListener("click",e=>{
+    const b=e.target.closest("[data-acct]"); if(!b) return;
+    const a=b.dataset.acct, open=!document.getElementById("acct-sheet")?.hidden&&document.getElementById("acct-sheet");
+    if(a==="close") closeAcct();
+    else if(a==="logout") logoutAcct();
+    else if(a==="open") openAcct();
+    else if(open&&(a==="login"||a==="create")){ acctTab=a; acctMsg=null; acctSheet(); }
+    else openAcct(a);
+  });
+  document.addEventListener("submit",e=>{ if(e.target.id==="acct-form"){ e.preventDefault(); if(!acctBusy) submitAcct(); } });
+  document.addEventListener("keydown",e=>{ if(e.key==="Escape"){ const el=document.getElementById("acct-sheet"); if(el&&!el.hidden) closeAcct(); } });
+  // au retour sur l'onglet : reprend le portefeuille enregistré depuis un autre appareil
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&ACCT&&api) pullState(false); });
+  if(typeof EN!=="undefined") for(const [f,en] of [["Mon compte","My account"],["Se connecter","Log in"],["Créer un compte","Create an account"],["Créer mon compte","Create my account"],["Identifiant","Username"],["Mot de passe","Password"],["Confirme le mot de passe","Confirm password"],["Fermer","Close"],["Gérer","Manage"],["Pas connecté","Not logged in"],["Se déconnecter de cet appareil","Log out of this device"],["Connexion…","Logging in…"],["Création du compte…","Creating account…"]]) if(!EN.has(f)) EN.set(f,en);
 
   /* ---------- actions ---------- */
   const CODE_CH="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -355,6 +498,7 @@
   pollT=setInterval(()=>{ if(ACTIVE&&api){ fetchMembers(ACTIVE.group.code); onPrices(); saveValue(); } if(api&&groups.length) resync(); },60000);
 
   window.CONTEST={panelHTML,tradeSwitch,blocked,save,onPrices,setActive,list:()=>groups};
-  if(configured()&&(lsGet(LS_JOINED)||lsGet(LS_ACTIVE))) init().catch(()=>{});
+  if(configured()&&(lsGet(LS_JOINED)||lsGet(LS_ACTIVE)||ACCT)) init().catch(()=>{});
+  acctFoot();
   if(view==="portefeuille"||view==="detail") render(true);   // la page a été dessinée avant le chargement de ce fichier
 })();
